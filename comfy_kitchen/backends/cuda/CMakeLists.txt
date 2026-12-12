@@ -4,6 +4,19 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 project(comfy_kitchen_cuda LANGUAGES CXX CUDA)
+
+# Enable compiler launchers only after CMake identifies the host and CUDA
+# compilers. This keeps ccache out of the MSVC/NVCC detection probes on
+# Windows, while still wrapping all target compilation commands.
+if(DEFINED COMFY_CXX_COMPILER_LAUNCHER)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${COMFY_CXX_COMPILER_LAUNCHER}")
+    message(STATUS "C++ compiler launcher: ${CMAKE_CXX_COMPILER_LAUNCHER}")
+endif()
+if(DEFINED COMFY_CUDA_COMPILER_LAUNCHER)
+    set(CMAKE_CUDA_COMPILER_LAUNCHER "${COMFY_CUDA_COMPILER_LAUNCHER}")
+    message(STATUS "CUDA compiler launcher: ${CMAKE_CUDA_COMPILER_LAUNCHER}")
+endif()
+
 find_package(CUDAToolkit REQUIRED)
 
 if(MSVC)
@@ -76,11 +89,18 @@ set(CUDA_NVCC_FLAGS
     --expt-relaxed-constexpr
     --expt-extended-lambda
     --use_fast_math
+    --compress-mode=size
 )
 
 # Pass MSVC standard-conforming preprocessor flag to nvcc (required by CCCL 2.8+)
 if(MSVC)
     list(APPEND CUDA_NVCC_FLAGS -Xcompiler=/Zc:preprocessor)
+    # Work around MSVC's dependent non-type parameter-pack deduction bug in
+    # CuTe (NVIDIA/cutlass#3065). C++20 implicitly enables /permissive-,
+    # which produces C3545 in cute/stride.hpp on Windows ARM64.
+    if(COMFY_MSVC_PERMISSIVE)
+        list(APPEND CUDA_NVCC_FLAGS -Xcompiler=/permissive)
+    endif()
     # Suppress harmless warnings from CCCL headers (unused variables in constexpr contexts)
     list(APPEND CUDA_NVCC_FLAGS --diag-suppress=177)
 endif()
@@ -105,22 +125,86 @@ set(CUDA_SOURCES
     ops/quantize_nvfp4.cu
     ops/quantize_mxfp8.cu
     ops/cublas_gemm_nvfp4.cu
-    ops/apply_rope.cu
+    ops/cublas_gemm_int8.cu
+    ops/cutlass_gemm_int8.cu
+    ops/cutlass_gemm_fp16.cu
+    ops/cutlass_conv3d_fp16.cu
+    ops/group_norm_pad3d.cu
+    ops/turing_int8.cu
+    ops/int8_linear.cu
+    ops/convrot_w4a4.cu
+    ops/turing_int4.cu
+    ops/rms_rope.cu
+    ops/na3d.cu
+    sage_attention/sol_attn.cu
+    sage_attention/sol_attn_preprocess.cu
+    sage_attention/sol_attn_producer.cu
+    sage_attention/sol_attn_vtranspose.cu
+    sage_attention/sol_attn_route.cu
+    sage_attention/sol_attn_exact.cu
+    sage_attention/sol_attn_token.cu
+    sage_attention/vsa2_router.cu
     ops/quantize_svdquant_w4a4.cu
     ops/scaled_mm_svdquant_w4a4.cu
     ops/awq_w4a16.cu
+    ops/w4a8_gemm.cu
+    ops/memmove.cu
+    ops/adaln.cu
+    ops/flash_decode.cu
+    ops/gated_delta.cu
+    ops/delaunay3d.cu
+    ops/mesh_bvh.cu
+    ops/connected_components.cu
+    ops/edge_collapse.cu
+    ops/min_cut.cu
+    sage_attention/quant_v_int8.cu
+    sage_attention/quant_qk_int8.cu
+    sage_attention/sage_attn_launcher.cu
+    sage_attention/int8_decode.cu
 )
 
 set(CPP_SOURCES
     dlpack_bindings.cpp
+    int8_decode_bindings.cpp
 )
+
+# Keep CUDA compilation independent of the Python extension target. The
+# kernels consume CUDA, DLPack, and project headers only, so a compiler cache
+# can reuse their fatbin objects across CPython wheel builds. _C remains the
+# only Python-facing shared library.
+add_library(comfy_kitchen_cuda_kernels OBJECT ${CUDA_SOURCES})
+target_compile_options(comfy_kitchen_cuda_kernels PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${CUDA_NVCC_FLAGS}>
+)
+target_include_directories(comfy_kitchen_cuda_kernels PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/sage_attention
+    ${CMAKE_CURRENT_SOURCE_DIR}/flash_compat
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/flash-attention/csrc/flash_attn/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/cutlass/include
+    ${CUDAToolkit_INCLUDE_DIRS}
+)
+
+# CUTLASS (header-only) for the near-peak INT8 GEMM. Vendored at
+# third_party/cutlass (or pass -DCOMFY_CUTLASS_DIR). Optional: without it the
+# CUTLASS op compiles to a stub and int8_linear falls back to cuBLAS.
+if(NOT DEFINED COMFY_CUTLASS_DIR)
+    set(COMFY_CUTLASS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/cutlass/include")
+endif()
+if(EXISTS "${COMFY_CUTLASS_DIR}/cutlass/version.h")
+    message(STATUS "CUTLASS found: ${COMFY_CUTLASS_DIR}")
+    target_include_directories(comfy_kitchen_cuda_kernels PRIVATE ${COMFY_CUTLASS_DIR})
+    target_compile_definitions(comfy_kitchen_cuda_kernels PRIVATE COMFY_HAVE_CUTLASS)
+else()
+    message(STATUS "CUTLASS not found at ${COMFY_CUTLASS_DIR} - int8 GEMM uses cuBLAS only")
+endif()
 
 # Create the nanobind module
 # Python 3.12+: Use stable ABI (abi3) for forward compatibility with 3.13+
 # Python 3.10/3.11: Version-specific module (nanobind stable ABI requires 3.12+)
 if(Python_VERSION VERSION_GREATER_EQUAL "3.12")
     message(STATUS "Python ${Python_VERSION} detected - enabling stable ABI (abi3)")
-    nanobind_add_module(_C NB_STATIC STABLE_ABI LTO ${CPP_SOURCES} ${CUDA_SOURCES})
+    nanobind_add_module(_C NB_STATIC STABLE_ABI LTO ${CPP_SOURCES})
     # Explicitly set abi3 suffix
     if(WIN32)
         set_target_properties(_C PROPERTIES SUFFIX ".abi3.pyd")
@@ -130,15 +214,78 @@ if(Python_VERSION VERSION_GREATER_EQUAL "3.12")
     target_compile_definitions(_C PRIVATE Py_LIMITED_API=0x030C0000)
 else()
     message(STATUS "Python ${Python_VERSION} detected - building version-specific wheel")
-    nanobind_add_module(_C NB_STATIC LTO ${CPP_SOURCES} ${CUDA_SOURCES})
+    nanobind_add_module(_C NB_STATIC LTO ${CPP_SOURCES})
+endif()
+
+target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_kitchen_cuda_kernels>)
+
+# Sol-Attn's head width is a compile-time constant (sol_layout.cuh): its sources are built again for
+# every width other than 128. This list is the only one: the binding dispatches on it (SOL_WIDTHS) and
+# Python reads it back as _C.sol_attn_head_dims.
+set(SOL_ATTN_EXTRA_HEAD_DIMS 64 96 256)
+list(TRANSFORM SOL_ATTN_EXTRA_HEAD_DIMS REPLACE "(.+)" "X(\\1, name)" OUTPUT_VARIABLE SOL_WIDTHS)
+list(JOIN SOL_WIDTHS " " SOL_WIDTHS)
+file(CONFIGURE OUTPUT sol_attn_widths.h CONTENT "#define SOL_WIDTHS(X, name) ${SOL_WIDTHS}\n")
+target_include_directories(_C PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+set(SOL_ATTN_SOURCES ${CUDA_SOURCES})
+list(FILTER SOL_ATTN_SOURCES INCLUDE REGEX "sol_attn")
+foreach(hd ${SOL_ATTN_EXTRA_HEAD_DIMS})
+    add_library(comfy_sol_attn_hd${hd} OBJECT ${SOL_ATTN_SOURCES})
+    target_compile_definitions(comfy_sol_attn_hd${hd} PRIVATE SOL_HEAD_DIM=${hd})
+    target_compile_options(comfy_sol_attn_hd${hd} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${CUDA_NVCC_FLAGS}>)
+    target_include_directories(comfy_sol_attn_hd${hd} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/sage_attention ${CUDAToolkit_INCLUDE_DIRS})
+    target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_sol_attn_hd${hd}>)
+endforeach()
+
+# The packed converter requires architecture-specific images. Derive these
+# from the requested architectures; NVCC supplies the members of 'f' families.
+if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.1")
+    execute_process(COMMAND "${CMAKE_CUDA_COMPILER}" --list-gpu-code
+        OUTPUT_VARIABLE convrot_gpu_codes RESULT_VARIABLE convrot_list_status)
+    if(NOT convrot_list_status EQUAL 0)
+        message(FATAL_ERROR "Cannot query NVCC architecture support for ConvRot")
+    endif()
+    string(REGEX MATCHALL "sm_[0-9]+" convrot_family_archs "${convrot_gpu_codes}")
+    list(TRANSFORM convrot_family_archs REPLACE "^sm_" "")
+    list(TRANSFORM convrot_family_archs APPEND "a-real")
+    set(COMFY_CONVROT_ARCHS "")
+    foreach(arch IN LISTS COMFY_CUDA_ARCHS)
+        if(NOT arch MATCHES "^([0-9]+)")
+            continue()
+        endif()
+        set(cc "${CMAKE_MATCH_1}")
+        if(arch MATCHES "f(-real)?$")
+            string(REGEX REPLACE "[0-9]$" "" family "${cc}")
+            set(targets ${convrot_family_archs})
+            list(FILTER targets INCLUDE REGEX "^${family}[0-9]a-real$")
+            list(APPEND COMFY_CONVROT_ARCHS ${targets})
+        elseif(cc GREATER_EQUAL 90)
+            list(APPEND COMFY_CONVROT_ARCHS "${cc}a-real")
+        elseif(cc GREATER_EQUAL 80)
+            list(APPEND COMFY_CONVROT_ARCHS "${cc}-real")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES COMFY_CONVROT_ARCHS)
+    message(STATUS "ConvRot fast architectures: ${COMFY_CONVROT_ARCHS}")
+    if(COMFY_CONVROT_ARCHS)
+        set(COMFY_CONVROT_CCS ${COMFY_CONVROT_ARCHS})
+        list(TRANSFORM COMFY_CONVROT_CCS REPLACE "[^0-9]" "")
+        list(JOIN COMFY_CONVROT_CCS "\\," COMFY_CONVROT_CCS)
+        add_library(comfy_convrot_fast OBJECT ops/int8_linear.cu)
+        set_target_properties(comfy_convrot_fast PROPERTIES
+            CUDA_ARCHITECTURES "${COMFY_CONVROT_ARCHS}"
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        target_compile_definitions(comfy_convrot_fast PRIVATE
+            COMFY_BUILD_CONVROT_FAST "COMFY_CONVROT_CCS=${COMFY_CONVROT_CCS}")
+        target_compile_options(comfy_convrot_fast PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${CUDA_NVCC_FLAGS}>)
+        target_include_directories(comfy_convrot_fast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CUDAToolkit_INCLUDE_DIRS})
+        target_compile_definitions(comfy_kitchen_cuda_kernels PRIVATE COMFY_HAVE_CONVROT_BF16)
+        target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_convrot_fast>)
+    endif()
 endif()
 
 target_compile_definitions(_C PRIVATE NB_STATIC)
-
-# Set target properties
-target_compile_options(_C PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:${CUDA_NVCC_FLAGS}>
-)
 
 # Include directories
 target_include_directories(_C PRIVATE

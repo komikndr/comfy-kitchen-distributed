@@ -59,6 +59,46 @@ class TestShapeRules:
         assert "2" in ExactDims(ndim=2).describe()
 
 
+@pytest.mark.parametrize(
+    ("mma_packed", "qdata_shape", "scale_shape", "expected"),
+    [
+        (False, (16, 128), (16, 16), True),
+        (True, (2304,), (0,), True),
+        (False, (2304,), (0,), False),
+        (True, (16, 128), (16, 16), False),
+    ],
+)
+def test_w4a8_storage_constraints(mma_packed, qdata_shape, scale_shape, expected):
+    result = ck.registry.validate_backend_for_call(
+        "eager", "w4a8_packed_linear" if mma_packed else "w4a8_int8_linear",
+        {
+            "qdata": torch.empty(qdata_shape, dtype=torch.int8),
+            "s_rel": torch.empty(scale_shape, dtype=torch.float8_e4m3fn),
+        },
+    )
+    assert result.success is expected
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_w4a8_packed_storage_is_linear_only(packed):
+    # Only the linear accepts MMA-packed storage; dequantization takes canonical 2D
+    # tensors (the layout unpacks first), with no packed flag to opt in.
+    n, k = 16, 256
+    qdata = torch.empty((n * k * 9 // 16,) if packed else (n, k // 2), dtype=torch.int8)
+    s_rel = torch.empty((0,) if packed else (n, k // 16), dtype=torch.float8_e4m3fn)
+    s_channel = torch.ones(n)
+    linear = ck.registry.validate_backend_for_call(
+        "eager", "w4a8_packed_linear" if packed else "w4a8_int8_linear",
+        {"x": torch.randn(1, k), "qdata": qdata, "s_rel": s_rel, "s_channel": s_channel},
+    )
+    dequant = ck.registry.validate_backend_for_call(
+        "eager", "dequantize_w4a8_int8_weight",
+        {"qdata": qdata, "s_rel": s_rel, "s_channel": s_channel},
+    )
+    assert linear.success is True
+    assert dequant.success is not packed
+
+
 class TestParamConstraint:
     """Tests for parameter constraint validation."""
 
@@ -227,7 +267,7 @@ class TestRegistryConstraintValidation:
         }
         backend = ck.registry.get_capable_backend("quantize_per_tensor_fp8", kwargs)
         assert backend is not None
-        assert backend in ["cuda", "triton", "eager"]
+        assert backend in ["hip", "cuda", "triton", "eager"]
 
     def test_get_capable_backend_no_match(self, device):
         """Test NoCapableBackendError when no backend can handle the call."""
@@ -333,3 +373,45 @@ class TestIntegrationWithBackends:
             {"x": x_2d, "per_tensor_scale": scale},
         )
         assert result.success is True
+
+
+class TestINT8Constraints:
+    """Tests for INT8 specific constraints."""
+
+    def test_int8_linear_shape_constraint(self, device):
+        """Test that int8_linear requires at least 2D input on CUDA backend."""
+        if device != "cuda":
+            pytest.skip("Test requires CUDA device")
+
+        backends = ck.list_backends()
+        cuda_status = backends.get("cuda", {})
+        if not cuda_status.get("available", False):
+            pytest.skip(f"CUDA backend is unavailable: {cuda_status.get('unavailable_reason')}")
+
+        x_1d = torch.randn(32, dtype=torch.float16, device=device)
+        weight = torch.randint(-128, 127, (64, 32), dtype=torch.int8, device=device)
+        scale = torch.tensor([1.0], dtype=torch.float32, device=device)
+
+        result = ck.registry.validate_backend_for_call(
+            "cuda",
+            "int8_linear",
+            {"x": x_1d, "weight": weight, "weight_scale": scale, "out_dtype": torch.float16},
+        )
+
+        assert result.success is False
+        assert "at least 2D" in str(result.failure_reason)
+
+    def test_int8_linear_dtype_constraint(self, device):
+        """Test that int8_linear requires int8 weight."""
+        x = torch.randn(16, 32, dtype=torch.float16, device=device)
+        weight_wrong = torch.randn(64, 32, dtype=torch.float16, device=device)
+        scale = torch.tensor([1.0], dtype=torch.float32, device=device)
+
+        # Check eager backend which also has the int8 constraint for weight
+        result = ck.registry.validate_backend_for_call(
+            "eager",
+            "int8_linear",
+            {"x": x, "weight": weight_wrong, "weight_scale": scale},
+        )
+        assert result.success is False
+        assert "torch.int8" in str(result.failure_reason)

@@ -4,13 +4,72 @@ import torch
 
 import comfy_kitchen
 from comfy_kitchen.tensor import (
+    AsymW4A8Int8Layout,
     BaseLayoutParams,
     QuantizedTensor,
     TensorCoreFP8Layout,
     TensorCoreMXFP8Layout,
     TensorCoreNVFP4Layout,
+    TensorWiseINT8Layout,
     get_cuda_capability,
 )
+
+
+def test_w4a8_positional_transpose_flag():
+    params = AsymW4A8Int8Layout.Params(
+        torch.ones(32, 16), torch.float32, (256, 32), torch.ones(32), None, None, 16, 256, False, True,
+    )
+    assert params.transposed and params.decode_lut is None
+
+
+@pytest.mark.parametrize(("bits", "levels"), [(3, 16), (4, 8)])
+def test_w4a8_quantize_rejects_mismatched_codebook(bits, levels, device):
+    weight = torch.ones(16, 256, dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="codebook must have shape"):
+        QuantizedTensor.from_float(weight, "AsymW4A8Int8Layout", bits=bits,
+                                   codebook_tensor=torch.linspace(-1, 1, levels, device=device))
+
+
+@pytest.mark.parametrize("bits", [4, 6, 8])
+@pytest.mark.parametrize("activation", ["rms_norm", "swiglu"])
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
+def test_linear_input_act(bits, activation, input_dtype):
+    torch.manual_seed(7)
+    w = torch.randn(32, 256, dtype=torch.bfloat16)
+    weight = (QuantizedTensor.from_float(w, "TensorWiseINT8Layout", convrot=True, per_channel=True)
+              if bits == 8 else QuantizedTensor.from_float(w, "AsymW4A8Int8Layout", bits=bits))
+    x = torch.randn(3, 512 if activation == "swiglu" else 256, dtype=input_dtype)
+    norm = torch.randn(256, dtype=input_dtype)
+    bias = torch.randn(32, dtype=input_dtype)
+    out_dtype = input_dtype if bits == 8 else w.dtype
+    residual = torch.randn(3, 32, dtype=out_dtype)
+    scale = torch.linspace(-1, 2, 32, dtype=out_dtype)
+    activated = (torch.nn.functional.rms_norm(x, (256,), norm, 1e-6) if activation == "rms_norm"
+                 else torch.nn.functional.silu(x[:, :256]) * x[:, 256:])
+    expected = torch.addcmul(residual, torch.nn.functional.linear(activated, weight, bias), scale)
+    got = weight.linear_input_act(x, bias, activation, norm, 1e-6, residual, scale)
+    assert got.dtype == out_dtype
+    assert torch.equal(got, expected)
+
+
+@pytest.mark.parametrize("layout", ["TensorCoreFP8Layout", "TensorWiseINT8Layout", "AsymW4A8Int8Layout"])
+def test_linear_input_act_not_implemented(layout):
+    weight = QuantizedTensor.from_float(torch.randn(32, 256, dtype=torch.bfloat16), layout)
+    if layout != "TensorCoreFP8Layout":
+        weight = weight.t()
+    x = torch.randn(3, weight.shape[1] * 2, dtype=torch.bfloat16)
+    original = x.clone()
+    assert weight.linear_input_act(x, input_act="swiglu") is NotImplemented
+    assert torch.equal(x, original)
+
+
+@pytest.mark.parametrize("layout", ["TensorCoreFP8Layout", "TensorWiseINT8Layout", "AsymW4A8Int8Layout"])
+def test_gemv_optimization_unsupported(layout):
+    weight = QuantizedTensor.from_float(torch.randn(32, 256, dtype=torch.bfloat16), layout)
+    storage = torch.full((64,), 73, dtype=torch.uint8)
+    assert weight.optimize_for_gemv(storage) is weight
+    assert weight.optimize_for_gemm(storage) is weight
+    assert torch.all(storage == 73)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -397,6 +456,16 @@ class TestQuantizedTensorFlatten:
     def test_tensor_flatten_unflatten_mxfp8(self):
         x = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16)
         qt = QuantizedTensor.from_float(x, "TensorCoreMXFP8Layout")
+
+        inner_tensors, ctx = qt.__tensor_flatten__()
+
+        assert "_qdata" in inner_tensors
+        assert "_param_scale" in inner_tensors
+        assert "layout_cls" in ctx
+
+    def test_tensor_flatten_unflatten_int8(self):
+        x = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16)
+        qt = QuantizedTensor.from_float(x, "TensorWiseINT8Layout")
 
         inner_tensors, ctx = qt.__tensor_flatten__()
 
@@ -877,6 +946,28 @@ class TestFP8ViewOperations:
 class TestNVFP4LinearOperations:
     """Tests for NVFP4 linear and matmul operations."""
 
+    @pytest.mark.skipif(torch.version.hip is None, reason="ROCm NVFP4 fallback")
+    def test_rocm_uses_dequantized_matmul(self, monkeypatch):
+        assert not TensorCoreNVFP4Layout.supports_fast_matmul()
+        x = torch.randn(19, 64, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(32, device="cuda", dtype=x.dtype)
+        with comfy_kitchen.use_backend("eager"):
+            xq = QuantizedTensor.from_float(x, "TensorCoreNVFP4Layout")
+            wq = QuantizedTensor.from_float(w, "TensorCoreNVFP4Layout")
+        xd, wd = xq.dequantize(), wq.dequantize()
+
+        def unexpected_scaled_mm(*args, **kwargs):
+            pytest.fail("ROCm attempted an NVIDIA block-scaled matmul")
+
+        monkeypatch.setattr(comfy_kitchen, "scaled_mm_nvfp4", unexpected_scaled_mm)
+        assert torch.equal(torch.mm(xq, wq.t()), torch.mm(xd, wd.t()))
+        assert torch.equal(torch.addmm(bias, xq, wq.t()), torch.addmm(bias, xd, wd.t()))
+        expected = torch.nn.functional.linear(xd, wd, bias)
+        assert torch.equal(torch.nn.functional.linear(xq, wq, bias), expected)
+        compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
+        torch.testing.assert_close(compiled(xq, wq, bias), expected)
+
     def test_nvfp4_linear_both_quantized(self):
         """Test NVFP4 linear with both input and weight quantized."""
         if not TensorCoreNVFP4Layout.supports_fast_matmul():
@@ -1024,6 +1115,26 @@ class TestNVFP4LinearOperations:
         assert result.shape == expected.shape
         assert torch.equal(result, expected)
 
+    def test_nvfp4_compiled_linear_with_bias_avoids_dequantization(self, monkeypatch):
+        if not TensorCoreNVFP4Layout.supports_fast_matmul():
+            pytest.skip("NVFP4 matmul requires Blackwell")
+        x = QuantizedTensor.from_float(torch.randn(32, 64, device="cuda", dtype=torch.bfloat16),
+                                       "TensorCoreNVFP4Layout")
+        w = QuantizedTensor.from_float(torch.randn(128, 64, device="cuda", dtype=torch.bfloat16),
+                                       "TensorCoreNVFP4Layout")
+        bias = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+        expected = comfy_kitchen.scaled_mm_nvfp4(
+            x._qdata, w._qdata, x._params.scale, w._params.scale,
+            x._params.block_scale, w._params.block_scale, bias=bias,
+        )
+
+        def fail_dequantize(self):
+            pytest.fail("Compiled NVFP4 linear fell back to dequantization")
+
+        monkeypatch.setattr(QuantizedTensor, "dequantize", fail_dequantize)
+        compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
+        torch.testing.assert_close(compiled(x, w, bias), expected, rtol=0, atol=0)
+
     def test_nvfp4_linear_output_dtype(self):
         """Test that NVFP4 linear output has correct dtype."""
         if not TensorCoreNVFP4Layout.supports_fast_matmul():
@@ -1166,6 +1277,28 @@ class TestTensorCoreMXFP8Layout:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 class TestMXFP8LinearOperations:
+
+    @pytest.mark.skipif(torch.version.hip is None, reason="ROCm MXFP8 fallback")
+    def test_rocm_uses_dequantized_matmul(self, monkeypatch):
+        assert not TensorCoreMXFP8Layout.supports_fast_matmul()
+        x = torch.randn(19, 64, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(32, device="cuda", dtype=x.dtype)
+        with comfy_kitchen.use_backend("eager"):
+            xq = QuantizedTensor.from_float(x, "TensorCoreMXFP8Layout")
+            wq = QuantizedTensor.from_float(w, "TensorCoreMXFP8Layout")
+        xd, wd = xq.dequantize(), wq.dequantize()
+
+        def unexpected_scaled_mm(*args, **kwargs):
+            pytest.fail("ROCm attempted a cuBLAS-swizzled MXFP8 matmul")
+
+        monkeypatch.setattr(comfy_kitchen, "scaled_mm_mxfp8", unexpected_scaled_mm)
+        assert torch.equal(torch.mm(xq, wq.t()), torch.mm(xd, wd.t()))
+        assert torch.equal(torch.addmm(bias, xq, wq.t()), torch.addmm(bias, xd, wd.t()))
+        expected = torch.nn.functional.linear(xd, wd, bias)
+        assert torch.equal(torch.nn.functional.linear(xq, wq, bias), expected)
+        compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
+        torch.testing.assert_close(compiled(xq, wq, bias), expected)
 
     def test_mxfp8_linear_both_quantized(self):
         if not TensorCoreMXFP8Layout.supports_fast_matmul():
@@ -1334,3 +1467,87 @@ class TestMXFP8ShapeOperationsFallback:
         assert torch.equal(result, expected)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+class TestTensorWiseINT8Layout:
+    """Tests for TensorWiseINT8Layout."""
+
+    def test_quantize_weight(self):
+        x = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+        qdata, params = TensorWiseINT8Layout.quantize(x, is_weight=True)
+
+        assert qdata.dtype == torch.int8
+        assert qdata.shape == x.shape
+        assert params.scale.dim() == 0 or params.scale.numel() == 1
+        assert params.is_weight is True
+
+    def test_quantize_activation(self):
+        x = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+        qdata, params = TensorWiseINT8Layout.quantize(x, is_weight=False)
+
+        assert qdata.dtype == torch.int8
+        assert qdata.shape == x.shape
+        assert params.scale.shape == (128, 1)
+        assert params.is_weight is False
+
+    def test_dequantize_roundtrip(self):
+        x = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16) * 10
+        qdata, params = TensorWiseINT8Layout.quantize(x)
+        dq = TensorWiseINT8Layout.dequantize(qdata, params)
+
+        assert dq.dtype == torch.bfloat16
+        assert dq.shape == x.shape
+        # INT8 has limited precision, so use loose tolerance
+        assert torch.allclose(dq, x, rtol=0.2, atol=0.2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+class TestINT8LinearOperations:
+    """Tests for INT8 linear operations using QuantizedTensor."""
+
+    def test_int8_linear_weight_quantized(self):
+        import comfy_kitchen as ck
+
+        batch, in_features, out_features = 32, 64, 128
+        x = torch.randn(batch, in_features, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(out_features, in_features, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(out_features, device="cuda", dtype=torch.bfloat16)
+
+        qt_w = QuantizedTensor.from_float(w, "TensorWiseINT8Layout")
+
+        result = torch.nn.functional.linear(x, qt_w, bias)
+
+        # Reference: the same quantized weight through the eager backend.
+        with ck.registry.use_backend("eager"):
+            expected = torch.nn.functional.linear(x, qt_w, bias)
+
+        assert result.shape == expected.shape
+        # Not the same arithmetic: eager dequantizes and multiplies in floating
+        # point, a fused backend accumulates INT32 exactly and scales once. On an
+        # element where the sum nearly cancels they differ by far more than a
+        # relative tolerance allows, so both are checked against the exact product
+        # of the dequantized operands, which is what each one approximates.
+        truth = x.float() @ qt_w.dequantize().float().t() + bias.float()
+        limit = 0.05 * truth.abs().max()
+        for name, got in (("fused", result), ("eager", expected)):
+            assert (got.float() - truth).abs().max() < limit, name
+
+    def test_int8_mm(self):
+        import comfy_kitchen as ck
+
+        m, k, n = 64, 128, 256
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) # (out, in)
+
+        qt_b = QuantizedTensor.from_float(b, "TensorWiseINT8Layout")
+
+        # mm(a, b.t())
+        result = torch.mm(a, qt_b.t())
+        with ck.registry.use_backend("eager"):
+            expected = torch.mm(a, qt_b.t())
+
+        assert result.shape == expected.shape
+        # See test_int8_linear_weight_quantized on why this is not an allclose.
+        truth = a.float() @ qt_b.dequantize().float().t()
+        limit = 0.05 * truth.abs().max()
+        for name, got in (("fused", result), ("eager", expected)):
+            assert (got.float() - truth).abs().max() < limit, name

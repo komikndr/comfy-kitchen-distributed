@@ -3,17 +3,19 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import torch
 
 import comfy_kitchen as ck
 from comfy_kitchen.float_utils import roundup
 
-from .base import BaseLayoutParams, QuantizedLayout, dequantize_args, register_layout_op
-
-if TYPE_CHECKING:
-    from .base import QuantizedTensor
+from .base import (
+    BaseLayoutParams,
+    QuantizedLayout,
+    QuantizedTensor,
+    dequantize_args,
+    register_layout_op,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,11 @@ class TensorCoreMXFP8Layout(QuantizedLayout):
     """
 
     MIN_SM_VERSION = (10, 0)
+
+    @classmethod
+    def supports_fast_matmul(cls) -> bool:
+        # ROCm also exposes its architecture through torch.cuda.get_device_capability().
+        return torch.version.hip is None and super().supports_fast_matmul()
 
     @dataclass(frozen=True)
     class Params(BaseLayoutParams):
@@ -130,8 +137,6 @@ def _slice_to_original_shape(result: torch.Tensor, orig_m: int, orig_n: int) -> 
 @register_layout_op(torch.ops.aten.t.default, TensorCoreMXFP8Layout)
 def _handle_mxfp8_transpose(qt, args, kwargs):
     """Handle transpose as a logical flag flip for MXFP8."""
-    from .base import QuantizedTensor
-
     input_tensor = args[0]
     if not isinstance(input_tensor, QuantizedTensor):
         return torch.ops.aten.t.default(*args, **kwargs)
@@ -149,13 +154,12 @@ def _handle_mxfp8_transpose(qt, args, kwargs):
 @register_layout_op(torch.ops.aten.mm.default, TensorCoreMXFP8Layout)
 def _handle_mxfp8_mm(qt, args, kwargs):
     """MXFP8 mm: requires b to be logically transposed (from .t() call)."""
-    from .base import QuantizedTensor
-
     a, b = args[0], args[1]
 
     if not (isinstance(a, QuantizedTensor) and isinstance(b, QuantizedTensor)):
         return torch.mm(*dequantize_args(args))
-    if a._qdata.dim() != 2:
+    # The scaled kernel takes 2D operands and the cuBLAS-swizzled block scales.
+    if torch.version.hip is not None or a._qdata.dim() != 2:
         return torch.mm(*dequantize_args(args))
 
     a_transposed = getattr(a._params, "transposed", False)
@@ -179,13 +183,11 @@ def _handle_mxfp8_mm(qt, args, kwargs):
 @register_layout_op(torch.ops.aten.addmm.default, TensorCoreMXFP8Layout)
 def _handle_mxfp8_addmm(qt, args, kwargs):
     """MXFP8 addmm: bias + input @ weight.T (decomposed from F.linear with bias)."""
-    from .base import QuantizedTensor
-
     bias, mat1, mat2 = args[0], args[1], args[2]
 
     if not (isinstance(mat1, QuantizedTensor) and isinstance(mat2, QuantizedTensor)):
         return torch.addmm(*dequantize_args((bias, mat1, mat2)))
-    if mat1._qdata.dim() != 2:
+    if torch.version.hip is not None or mat1._qdata.dim() != 2:
         return torch.addmm(*dequantize_args((bias, mat1, mat2)))
 
     input_transposed = getattr(mat1._params, "transposed", False)
@@ -211,14 +213,12 @@ def _handle_mxfp8_addmm(qt, args, kwargs):
 @register_layout_op(torch.ops.aten.linear.default, TensorCoreMXFP8Layout)
 def _handle_mxfp8_linear(qt, args, kwargs):
     """MXFP8 linear: input @ weight.T + bias."""
-    from .base import QuantizedTensor
-
     input_tensor, weight = args[0], args[1]
     bias = args[2] if len(args) > 2 else None
 
     if not (isinstance(input_tensor, QuantizedTensor) and isinstance(weight, QuantizedTensor)):
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
-    if input_tensor._qdata.dim() != 2:
+    if torch.version.hip is not None or input_tensor._qdata.dim() != 2:
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
 
     if getattr(input_tensor._params, "transposed", False) or getattr(weight._params, "transposed", False):

@@ -117,6 +117,28 @@ class QuantizedLayout(ABC):
         raise NotImplementedError
 
     @classmethod
+    def requantize_kwargs(cls, qtensor: QuantizedTensor) -> dict[str, Any]:
+        """Return layout-specific kwargs for requantizing a dequantized tensor."""
+        return {}
+
+    @classmethod
+    def linear_input_act(cls, weight: QuantizedTensor, x: torch.Tensor, bias=None,
+                         input_act=None, input_act_weight=None, input_act_eps=0.0,
+                         residual=None, residual_scale=None):
+        """Return the activated linear result, or NotImplemented without modifying inputs."""
+        return NotImplemented
+
+    @classmethod
+    def optimize_for_gemv(cls, weight: QuantizedTensor, storage: torch.Tensor) -> QuantizedTensor:
+        """Optionally optimize resident storage for small-M linear calls."""
+        return weight
+
+    @classmethod
+    def optimize_for_gemm(cls, weight: QuantizedTensor, storage: torch.Tensor) -> QuantizedTensor:
+        """Optionally optimize resident storage for large-M linear calls."""
+        return weight
+
+    @classmethod
     def supports_fast_matmul(cls) -> bool:
         """Check if fast quantized matmul is supported on current hardware."""
         if cls.MIN_SM_VERSION is None:
@@ -139,14 +161,9 @@ class QuantizedLayout(ABC):
 
     @classmethod
     def pre_all_gather(cls, qtensor: QuantizedTensor, mesh):
-        """Prepare data for FSDP all_gather.
+        from .distributed import pre_all_gather
 
-        Returns:
-            Tuple of (all_gather_outputs, metadata):
-                - all_gather_outputs: data to be gathered (as tuple of tensors)
-                - metadata: additional info needed after gathering (as tuple)
-        """
-        raise NotImplementedError(f"pre_all_gather not implemented for {cls.__name__}")
+        return pre_all_gather(qtensor, mesh)
 
     @classmethod
     def post_all_gather(
@@ -158,19 +175,9 @@ class QuantizedLayout(ABC):
         *,
         out: QuantizedTensor | None = None,
     ):
-        """Reconstruct QuantizedTensor after FSDP all_gather.
+        from .distributed import post_all_gather
 
-        Args:
-            qtensor: Original quantized tensor (used for layout context)
-            all_gather_outputs: Gathered tensors
-            metadata: Metadata from pre_all_gather
-            param_dtype: Expected parameter dtype
-            out: Optional output tensor to update in-place
-
-        Returns:
-            Either updates out in-place (returns None) or returns new (QuantizedTensor, metadata) tuple
-        """
-        raise NotImplementedError(f"post_all_gather not implemented for {cls.__name__}")
+        return post_all_gather(qtensor, all_gather_outputs, metadata, param_dtype, out=out)
 
 
 class QuantizedTensor(torch.Tensor):
@@ -285,11 +292,13 @@ class QuantizedTensor(torch.Tensor):
         """
         if params is None:
             params = self._params.clone() if clone_params else self._params
-        return QuantizedTensor(
+        result = QuantizedTensor(
             qdata if qdata is not None else self._qdata,
             self._layout_cls,
             params,
         )
+        result._shard_shape = self._shard_shape
+        return result
 
     # ==================== Core Operations ====================
 
@@ -299,8 +308,37 @@ class QuantizedTensor(torch.Tensor):
     def is_pinned(self):
         return self._qdata.is_pinned()
 
+    def pin_memory(self, device=None):
+        pinned = {name: getattr(self.params, name).pin_memory(device) for name in self.params._tensor_fields()}
+        return self._copy_with(qdata=self._qdata.pin_memory(device), params=dataclasses.replace(self.params, **pinned))
+
     def storage(self):
         return self._qdata.storage()
+
+    def optimize_for_gemv(self, storage: torch.Tensor) -> QuantizedTensor:
+        """Optimize a resident weight within its caller-owned byte buffer.
+
+        May overwrite this weight's storage; use the returned tensor afterwards.
+        Other weights/metadata in the buffer remain intact. Both GEMV and GEMM must
+        remain supported. Unsupported layouts return self without modifying storage.
+        """
+        return self.layout_cls.optimize_for_gemv(self, storage)
+
+    def optimize_for_gemm(self, storage: torch.Tensor) -> QuantizedTensor:
+        """Optimize a resident weight for large-M linear calls; same storage contract as optimize_for_gemv."""
+        return self.layout_cls.optimize_for_gemm(self, storage)
+
+    def linear_input_act(self, x: torch.Tensor, bias=None, input_act=None,
+                         input_act_weight=None, input_act_eps=0.0,
+                         residual=None, residual_scale=None):
+        """Compute linear(act(x), self, bias), optionally followed by residual addcmul.
+
+        Return NotImplemented when the layout cannot handle this operation; the caller
+        owns the eager fallback. Norm weights must already be prepared on x's device.
+        """
+        return self.layout_cls.linear_input_act(
+            self, x, bias, input_act, input_act_weight, input_act_eps, residual, residual_scale,
+        )
 
     def dequantize(self) -> torch.Tensor:
         # Ensure qdata is contiguous - backends may not handle non-contiguous views
@@ -328,6 +366,15 @@ class QuantizedTensor(torch.Tensor):
     def state_dict(self, prefix: str = "") -> dict[str, torch.Tensor]:
         tensors = self.layout_cls.state_dict_tensors(self._qdata, self._params)
         return {f"{prefix}{suffix}": tensor for suffix, tensor in tensors.items()}
+
+    def requantize_from_float(self, tensor: torch.Tensor, **kwargs) -> QuantizedTensor:
+        """Quantize a float tensor using this tensor's layout-specific options.
+
+        Caller-supplied kwargs override preserved layout options such as scale.
+        """
+        qkwargs = self.layout_cls.requantize_kwargs(self)
+        qkwargs.update(kwargs)
+        return type(self).from_float(tensor, self._layout_cls, **qkwargs)
 
     # ==================== Flatten/Unflatten Protocol ====================
 
@@ -364,8 +411,12 @@ class QuantizedTensor(torch.Tensor):
 
     # ==================== FSDP Hooks ====================
 
+    # FSDP narrows its padded new_zeros buffer before the gather. The mesh-only
+    # extension permits packed payloads whose widths differ from the logical
+    # weight even on the short last rank (PyTorch 2.9).
+    _shard_shape = None
+
     def fsdp_pre_all_gather(self, mesh):
-        """FSDP pre_all_gather hook - delegates to layout class."""
         return self.layout_cls.pre_all_gather(self, mesh)
 
     def fsdp_post_all_gather(
@@ -402,6 +453,7 @@ class QuantizedTensor(torch.Tensor):
                     return op_handlers[parent_cls](qt, args, kwargs)
 
         # Step 3: Fallback to dequantization
+        logger.debug(f"Unhandled op {func} for {layout_cls.__name__ if layout_cls else 'unknown'}, dequantizing")
         return cls._dequant_and_fallback(func, args, kwargs)
 
     @classmethod
@@ -446,7 +498,7 @@ def _parse_to_args(args, kwargs):
 
 
 def _handle_detach(qt, args, kwargs):
-    return qt._copy_with(qdata=qt._qdata.detach())
+    return qt._copy_with(qdata=qt._qdata.detach(), clone_params=False)
 
 
 def _handle_clone(qt, args, kwargs):
@@ -491,10 +543,11 @@ def _handle_is_contiguous(qt, args, kwargs):
 
 def _handle_copy_(qt, args, kwargs):
     dst, src = args[0], args[1]
-    non_blocking = kwargs.get("non_blocking", len(args) >= 3)
-
+    non_blocking = kwargs.get("non_blocking", args[2] if len(args) >= 3 else False)
+    if not isinstance(src, QuantizedTensor):
+        raise TypeError(f"Cannot copy {type(src).__name__} to QuantizedTensor")
     if not isinstance(dst, QuantizedTensor):
-        dst = QuantizedTensor(src._qdata, src._layout_cls, src._params)
+        return dst.copy_(src.dequantize(), non_blocking=non_blocking)
 
     if dst._layout_cls != src._layout_cls:
         raise TypeError(f"Layout mismatch: {dst._layout_cls} vs {src._layout_cls}")
