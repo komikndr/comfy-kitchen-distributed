@@ -63,6 +63,29 @@ Ascend support for `quantize_and_rotate_rowwise` requires
 These capabilities are registered only when the
 corresponding operator is available.
 
+## Distributed Capabilities Matrix
+
+DTensor `Shard(0)` and FSDP2 `fully_shard` split untransposed 2D weights by
+output row, including uneven splits. They communicate quantized codes and
+row-specific metadata, then restore the layout for inference.
+
+| Layout | Supported formats | DTensor | FSDP2 pre/post all-gather |
+|---|---|:---:|:---:|
+| `TensorCoreFP8Layout` | E4M3, E5M2 | ✓ | ✓ |
+| `TensorCoreNVFP4Layout` | NVFP4 | ✓ | ✓ |
+| `TensorCoreMXFP8Layout` | MXFP8 | ✓ | ✓ |
+| `TensorWiseINT8Layout` | Per-tensor, per-channel, ConvRot | ✓ | ✓ |
+| `AsymW4A8Int8Layout` | W3A8, W4A8, W5A8, W6A8 | ✓ | ✓ |
+| `TensorCoreConvRotW4A4Layout` | ConvRot W4A4 | ✓ | ✓ |
+| `TensorCoreAWQW4A16Layout` | Calibrated AWQ W4A16 | ✓ | ✓ |
+| `TensorCoreSVDQuantW4A4Layout` | Calibrated SVDQuant W4A4 | ✓ | ✓ |
+
+✓ Verified with PyTorch 2.9.1 on CPU/Gloo. CUDA/NCCL validation is pending.
+
+When constructing shards manually in custom nodes such as
+[Raylight](https://github.com/komikndr/raylight), use identical replicated
+metadata (such as codebooks and tensor scales) on all ranks.
+
 ## Huawei Ascend backend
 
 Ascend `convrot_w4a4_linear` requires `npu_quant_matmul`, not RotateQuant.
@@ -215,27 +238,6 @@ been reviewed and added.
 Both extensions are built against the Python limited API on 3.12+, so a wheel
 carrying CUDA and HIP side by side keeps its `abi3` tag. At runtime only the
 extension matching PyTorch's CUDA or ROCm runtime is loaded.
-
-## Distributed weight sharding
-
-DTensor `Shard(0)` and FSDP2 `fully_shard` split untransposed 2D weights by
-output row, including uneven splits. They communicate quantized codes and
-row-specific metadata, then restore the layout for inference.
-
-| Layout | Supported formats |
-|---|---|
-| `TensorCoreFP8Layout` | E4M3, E5M2 |
-| `TensorCoreNVFP4Layout` | NVFP4 |
-| `TensorCoreMXFP8Layout` | MXFP8 |
-| `TensorWiseINT8Layout` | Per-tensor, per-channel, ConvRot |
-| `AsymW4A8Int8Layout` | W3A8, W4A8, W5A8, W6A8 |
-| `TensorCoreConvRotW4A4Layout` | ConvRot W4A4 |
-| `TensorCoreAWQW4A16Layout` | Calibrated AWQ W4A16 |
-| `TensorCoreSVDQuantW4A4Layout` | Calibrated SVDQuant W4A4 |
-
-Use identical replicated metadata (such as codebooks and tensor scales)
-on all ranks when constructing shards manually. The distributed tests use
-PyTorch 2.9.1 and CPU/Gloo; GPU collectives require separate validation.
 
 ## Quantized Tensors
 
